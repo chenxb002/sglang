@@ -250,7 +250,11 @@ class _ProfilerBase(ABC):
                         record_shapes=record_shapes,
                     )
                 )
-        if ("CPU" in activities) or ("GPU" in activities):
+        if (
+            "CPU" in activities
+            or "GPU" in activities
+            or (current_platform.is_mlu() and "MLU" in activities)
+        ):
             inners.append(
                 _ProfilerTorch(
                     **kwargs,
@@ -323,6 +327,9 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             activity_map[current_platform.get_torch_profiler_activity_str()] = (
                 current_platform.get_torch_profiler_activity()
             )
+
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
 
         torchprof_activities = [
             activity_map[a] for a in self.activities if a in activity_map
