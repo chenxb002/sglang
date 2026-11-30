@@ -1,9 +1,9 @@
 ---
 title: Cambricon MLUs
-description: "Install SGLang on Cambricon MLUs and run speculative decoding with matching vendor runtime packages."
+description: "Install SGLang on Cambricon MLUs with matching vendor runtime packages."
 ---
 
-This guide describes how to install SGLang and run inference on Cambricon MLUs, including native MHA/MLA attention and speculative decoding with unquantized weights.
+This guide describes how to prepare the Cambricon software environment and install SGLang for MLU CI environment validation. MLU inference support is provided separately.
 
 ## Prerequisites
 
@@ -129,41 +129,9 @@ pip install -e "python[all_mlu]"
 MLU installation uses the shared `pyproject_other.toml` configuration. The `all_mlu`
 extra includes the runtime dependencies and tracing support. The native libraries and framework packages must already be installed.
 
-## Speculative decoding
-
-MLU supports `EAGLE`, `EAGLE3`, `NEXTN` (an alias for `EAGLE`), and `STANDALONE`. Choose a draft checkpoint compatible with your target model; see [speculative decoding](/docs/advanced_features/speculative_decoding) for the model-specific setup.
-
-After installing the matching components above, you can run this BF16, single-device example on an MLU590-M9DK. It uses `Qwen/Qwen3-8B` as both target and draft to check execution and acceptance. Use a smaller compatible draft or a trained EAGLE/MTP checkpoint when evaluating speed.
-
-```bash
-python -m sglang.launch_server \
-  --model-path Qwen/Qwen3-8B \
-  --device mlu --dtype bfloat16 --tp-size 1 \
-  --attention-backend mlu \
-  --speculative-algorithm STANDALONE \
-  --speculative-draft-model-path Qwen/Qwen3-8B \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --cuda-graph-bs-decode 1 2 4 \
-  --max-running-requests 4 \
-  --context-length 512 --max-total-tokens 1024
-```
-
-The native `mlu` attention backend enables target verification, draft decode, and draft extend graphs by default. Speculative prefill runs eagerly. You can disable graphs with `--disable-cuda-graph`; MLU speculation uses synchronous scheduling in either mode.
-
-Choose the attention backend and draft shape together:
-
-- With `--attention-backend mlu`, set `--speculative-eagle-topk 1` and `num_draft_tokens = num_steps + 1`.
-- With `--attention-backend triton`, tree drafting can use `topk > 1`, with `2 <= num_draft_tokens <= num_steps * topk + 1`. Triton speculation runs eagerly.
-- Target prefill, target decode, and draft attention must use the same backend. If you set `--speculative-draft-attention-backend`, match it to the target.
-- DP attention, adaptive drafting, and multi-layer EAGLE are not supported on MLU.
-
-Graph execution requires every model operator to support capture. The current generic unquantized MoE implementation does not, so use `--disable-cuda-graph` for DeepSeek MoE MTP until a compatible MoE backend is available. Unsupported capture raises an error; it does not automatically fall back to eager execution.
-
 ## Verify the CI environment
 
-Install the test dependencies, then run the single-device and two-device suites:
+Install the test dependencies, then run the single-device RMSNorm and two-device SGLang communicator suites:
 
 ```bash
 pip install -e "python[dev_mlu]"
@@ -171,4 +139,4 @@ python test/run_suite.py --hw mlu --suite extra-test-1-mlu
 python test/run_suite.py --hw mlu --suite extra-test-2-mlu
 ```
 
-These suites cover MLU operators, attention, graph replay, speculative decoding, and SGLang communicator collectives. The speculative tests load `Qwen/Qwen3-0.6B` by default; set `MLU_SPEC_TEST_MODEL` to a local compatible Qwen3 checkpoint to reuse downloaded weights. They also construct tiny random models to test MTP execution.
+These tests validate the MLU RMSNorm implementation and SGLang communicator collectives without loading a model or starting an inference server.
