@@ -851,10 +851,77 @@ class TestMluSRTPlatform(CustomTestCase):
             with self.subTest(fields=fields):
                 args = self._make_args(
                     speculative_algorithm="EAGLE",
+                    attention_backend="mlu",
                     **fields,
                 )
                 with self.assertRaises(ValueError):
                     handle_mlu_backends(args)
+
+    def test_speculative_algorithm_is_case_insensitive(self):
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+
+        for algorithm in ("eagle", "EaGlE3", "nextn", "standalone"):
+            with self.subTest(algorithm=algorithm):
+                args = self._make_args(speculative_algorithm=algorithm)
+                handle_mlu_backends(args)
+                self.assertEqual(
+                    resolution_result(args, "speculative_algorithm"), algorithm.upper()
+                )
+                self.assertEqual(args.speculative_algorithm, algorithm)
+
+    def test_model_default_triton_speculation_stays_eager(self):
+        from sglang.srt.arg_groups.model_overrides.olmo2 import _olmo2_overrides
+        from sglang.srt.arg_groups.overrides import (
+            declare_resolution,
+            resolution_result,
+        )
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.runtime_context import override_platform
+
+        # Model overrides run after the early MLU defaults. OLMo2 selects Triton
+        # on MLU even when the launch did not specify an attention backend.
+        for topk, draft_backend in ((1, None), (2, None), (2, "triton")):
+            with self.subTest(topk=topk, draft_backend=draft_backend):
+                args = self._make_args(
+                    speculative_algorithm="STANDALONE",
+                    speculative_eagle_topk=topk,
+                    speculative_draft_attention_backend=draft_backend,
+                )
+                handle_mlu_backends(args)
+                with override_platform(is_cuda=False):
+                    defaults = _olmo2_overrides(args, None)
+                self.assertEqual(defaults["attention_backend"], "triton")
+                declare_resolution(args, "test_model_defaults", **defaults)
+                handle_mlu_attention_backend_compatibility(args)
+                graph = resolution_result(args, "cuda_graph_config")
+                self.assertEqual(graph.decode.backend, Backend.DISABLED)
+                self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+                self.assertTrue(resolution_result(args, "disable_cuda_graph"))
+
+    def test_native_default_rejects_tree_and_mismatched_draft(self):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+
+        for fields in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_draft_attention_backend": "triton"},
+        ):
+            with self.subTest(fields=fields):
+                args = self._make_args(speculative_algorithm="EAGLE", **fields)
+                handle_mlu_backends(args)
+                declare_resolution(
+                    args, "test_platform_default", attention_backend="mlu"
+                )
+                with self.assertRaises(ValueError):
+                    handle_mlu_attention_backend_compatibility(args)
 
     def test_triton_speculative_tree_defaults(self):
         from sglang.srt.arg_groups.overrides import resolution_result

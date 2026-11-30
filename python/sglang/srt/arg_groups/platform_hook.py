@@ -125,7 +125,8 @@ def handle_mlu_backends(server_args: Any):
 def handle_mlu_speculative_defaults(server_args: Any) -> None:
     """Synchronous native MLU chain graphs or eager Triton speculation."""
     cfg = resolving_view(server_args)
-    if cfg.speculative_algorithm not in (
+    algorithm = cfg.speculative_algorithm.upper()
+    if algorithm not in (
         "EAGLE",
         "EAGLE3",
         "NEXTN",
@@ -136,10 +137,13 @@ def handle_mlu_speculative_defaults(server_args: Any) -> None:
         )
     prefill_backend, decode_backend = attention_backends_of(cfg)
     use_triton = prefill_backend == decode_backend == "triton"
+    # The early platform hook precedes model-specific attention defaults (e.g.
+    # OLMo2 selects Triton). Recheck backend-dependent rules after those resolve.
+    backends_resolved = prefill_backend is not None and decode_backend is not None
     topk = cfg.speculative_eagle_topk
     if topk is None:
         topk = 1
-    if topk < 1 or (not use_triton and topk != 1):
+    if topk < 1 or (backends_resolved and not use_triton and topk != 1):
         raise ValueError(
             "MLU speculative decoding requires topk=1 unless both attention "
             "phases use Triton; topk must be positive."
@@ -166,7 +170,7 @@ def handle_mlu_speculative_defaults(server_args: Any) -> None:
         "decode_attention_backend",
         "speculative_draft_attention_backend",
     ):
-        if getattr(cfg, field) not in (None, backend):
+        if backends_resolved and getattr(cfg, field) not in (None, backend):
             raise ValueError(
                 "MLU speculative target and draft must use the same attention backend."
             )
@@ -191,6 +195,7 @@ def handle_mlu_speculative_defaults(server_args: Any) -> None:
     declare_resolution(
         server_args,
         "handle_mlu_speculative_defaults",
+        speculative_algorithm=algorithm,
         speculative_num_steps=steps,
         speculative_num_draft_tokens=tokens,
         speculative_eagle_topk=topk,
@@ -218,12 +223,7 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "Use the same attention backend to ensure compatible layouts."
         )
     if cfg.speculative_algorithm is not None:
-        if prefill_backend != "triton" and cfg.speculative_eagle_topk != 1:
-            raise ValueError("MLU tree speculative decoding requires Triton attention.")
-        if cfg.speculative_draft_attention_backend not in (None, prefill_backend):
-            raise ValueError(
-                "MLU speculative target and draft must use the same attention backend."
-            )
+        handle_mlu_speculative_defaults(server_args)
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
