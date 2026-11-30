@@ -29,6 +29,22 @@ class MLUMultiStepDraftBackend:
             create_mlu_backend(model_runner) for _ in range(speculative_num_steps - 1)
         ]
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        for backend in self.attn_backends:
+            backend.init_cuda_graph_state(max_bs, max_num_tokens)
+
+    def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
+        for backend in self.attn_backends:
+            backend.init_forward_metadata_out_graph(forward_batch, in_capture)
+
+    def init_forward_metadata_in_graph(self, forward_batch):
+        # All steps read the same request table, but each sees one more draft token.
+        # Keep this arithmetic on device so replay consumes the current lengths.
+        for i, backend in enumerate(self.attn_backends):
+            backend.init_forward_metadata_in_graph(forward_batch)
+            if not forward_batch.forward_mode.is_idle():
+                backend.forward_metadata.seq_lens.add_(i + 1)
+
     def init_forward_metadata(self, forward_batch):
         # Step i attends to the prefix plus i + 1 already materialized draft tokens.
         original_seq_lens = forward_batch.seq_lens

@@ -806,7 +806,7 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
 
 
 class TestMluSRTPlatform(CustomTestCase):
-    """Eager speculative configuration on the MLU graph-capable base."""
+    """Native speculative graphs and eager fallbacks on MLU."""
 
     @staticmethod
     def _make_args(**fields):
@@ -816,13 +816,12 @@ class TestMluSRTPlatform(CustomTestCase):
         fields.setdefault("cuda_graph_config", CudaGraphConfig())
         return ServerArgs(model_path="unused", device="mlu", **fields)
 
-    def test_eager_speculative_defaults_and_guards(self):
+    def test_speculative_graph_defaults_and_guards(self):
         from sglang.srt.arg_groups.overrides import resolution_result
         from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             CudaGraphConfig,
-            Phase,
         )
 
         for algorithm in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE"):
@@ -835,13 +834,13 @@ class TestMluSRTPlatform(CustomTestCase):
                 ("speculative_eagle_topk", 1),
                 ("speculative_num_steps", 3),
                 ("speculative_num_draft_tokens", 4),
-                ("disable_cuda_graph", True),
+                ("disable_cuda_graph", False),
                 ("disable_overlap_schedule", True),
             ):
                 self.assertEqual(resolution_result(args, field), expected)
             graph = resolution_result(args, "cuda_graph_config")
-            for phase in Phase.ALL:
-                self.assertEqual(getattr(graph, phase).backend, Backend.DISABLED)
+            self.assertEqual(graph.decode.backend, Backend.FULL)
+            self.assertEqual(graph.prefill.backend, Backend.DISABLED)
             self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
         for fields in (
             {"speculative_eagle_topk": 2},
@@ -882,6 +881,7 @@ class TestMluSRTPlatform(CustomTestCase):
                     resolution_result(args, "speculative_num_draft_tokens"), tokens
                 )
                 self.assertTrue(resolution_result(args, "disable_overlap_schedule"))
+                self.assertTrue(resolution_result(args, "disable_cuda_graph"))
 
     def test_speculative_rejects_dp_and_incompatible_late_defaults(self):
         from sglang.srt.arg_groups.overrides import declare_resolution
@@ -916,7 +916,6 @@ class TestMluSRTPlatform(CustomTestCase):
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             CudaGraphConfig,
-            Phase,
         )
 
         graph_config = CudaGraphConfig.from_dict(
@@ -932,10 +931,8 @@ class TestMluSRTPlatform(CustomTestCase):
                 if algorithm is None:
                     self.assertEqual(resolved, graph_config)
                 else:
-                    for phase in Phase.ALL:
-                        self.assertEqual(
-                            getattr(resolved, phase).backend, Backend.DISABLED
-                        )
+                    self.assertEqual(resolved.decode.backend, Backend.FULL)
+                    self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
                 self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
                 self.assertEqual(
                     args.cuda_graph_config.prefill.backend, Backend.BREAKABLE
@@ -954,7 +951,10 @@ class TestMluSRTPlatform(CustomTestCase):
             args = self._make_args(
                 speculative_algorithm="EAGLE3",
                 cuda_graph_config=CudaGraphConfig.from_dict(
-                    {"prefill": {"backend": "breakable"}}
+                    {
+                        "decode": {"backend": "disabled"},
+                        "prefill": {"backend": "breakable"},
+                    }
                 ),
             )
             handle_mlu_backends(args)

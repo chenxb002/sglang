@@ -123,7 +123,7 @@ def handle_mlu_backends(server_args: Any):
 
 
 def handle_mlu_speculative_defaults(server_args: Any) -> None:
-    """Synchronous eager speculation: native MLU chains or Triton trees."""
+    """Synchronous native MLU chain graphs or eager Triton speculation."""
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm not in (
         "EAGLE",
@@ -176,21 +176,24 @@ def handle_mlu_speculative_defaults(server_args: Any) -> None:
         or cfg.speculative_adaptive
     ):
         raise NotImplementedError(
-            "MLU eager speculative decoding does not yet support DP attention, multi-layer EAGLE or adaptive drafting."
+            "MLU speculative decoding does not yet support DP attention, multi-layer EAGLE or adaptive drafting."
         )
     graph_fields = {}
     if cfg.cuda_graph_config is not None:
         graph_config = cfg.cuda_graph_config
-        for phase in Phase.ALL:
+        # Native topk=1 supports full target-verify, draft-decode and draft-extend
+        # graphs. Prefill stays eager; Triton speculation retains its eager path.
+        for phase in Phase.ALL if use_triton else (Phase.PREFILL,):
             graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
         graph_fields["cuda_graph_config"] = graph_config
+    if use_triton:
+        graph_fields["disable_cuda_graph"] = True
     declare_resolution(
         server_args,
         "handle_mlu_speculative_defaults",
         speculative_num_steps=steps,
         speculative_num_draft_tokens=tokens,
         speculative_eagle_topk=topk,
-        disable_cuda_graph=True,
         disable_overlap_schedule=True,
         **graph_fields,
     )

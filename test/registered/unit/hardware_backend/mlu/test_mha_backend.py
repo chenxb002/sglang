@@ -209,6 +209,51 @@ class TestMLUMHABackend(CustomTestCase):
         """Prefill and decode must include the same left window boundary."""
         self._check_attention(ForwardMode.MIXED, [2, 1], 1, window=8)
 
+    def test_speculative_graph_replay(self):
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
+        ):
+            with self.subTest(mode=mode):
+                width = 1 if mode.is_decode() else 4
+                fixture = self._create_fixture(mode, [width, width])
+                backend, batch = fixture.backend, fixture.forward_batch
+                backend.init_cuda_graph_state(2, 2 * width)
+                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+
+                def forward():
+                    backend.init_forward_metadata_in_graph(batch)
+                    return backend.forward(
+                        fixture.q,
+                        fixture.current_k,
+                        fixture.current_v,
+                        fixture.layer,
+                        batch,
+                    )
+
+                forward()
+                torch.mlu.synchronize()
+                graph = torch.mlu.MLUGraph()
+                with torch.mlu.graph(graph):
+                    captured = forward()
+                for _ in range(3):
+                    # Replay must consume updated device lengths and query data.
+                    batch.seq_lens.sub_(1)
+                    fixture.q.mul_(0.9)
+                    backend.init_forward_metadata_out_graph(batch)
+                    graph.replay()
+                    actual = captured.clone()
+                    backend.init_forward_metadata(batch)
+                    expected = backend.forward(
+                        fixture.q,
+                        fixture.current_k,
+                        fixture.current_v,
+                        fixture.layer,
+                        batch,
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+
     def test_speculative_context_headroom(self):
         # Context=32, but a valid prefix=27 plus eight verify tokens needs
         # three pages. Draft decode and draft extend must retain them too.

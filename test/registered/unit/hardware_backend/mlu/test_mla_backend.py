@@ -210,6 +210,42 @@ class TestMLUMLABackend(CustomTestCase):
                     lse.cpu(), expected_lse, atol=1e-3, rtol=1e-3
                 )
 
+    def test_speculative_graph_replay(self):
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
+        ):
+            with self.subTest(mode=mode):
+                width = 1 if mode.is_decode() else 4
+                fixture = self._create_latent_fixture([width, width], [21, 35], mode)
+                backend, batch = fixture.backend, fixture.forward_batch
+                backend.init_cuda_graph_state(2, 2 * width)
+                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+
+                def forward():
+                    backend.init_forward_metadata_in_graph(batch)
+                    return backend.forward(
+                        fixture.q, fixture.current, None, fixture.layer, batch
+                    )
+
+                forward()
+                torch.mlu.synchronize()
+                graph = torch.mlu.MLUGraph()
+                with torch.mlu.graph(graph):
+                    captured = forward()
+                for _ in range(3):
+                    batch.seq_lens.sub_(1)
+                    fixture.q.mul_(0.9)
+                    backend.init_forward_metadata_out_graph(batch)
+                    graph.replay()
+                    actual = captured.clone()
+                    backend.init_forward_metadata(batch)
+                    expected = backend.forward(
+                        fixture.q, fixture.current, None, fixture.layer, batch
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+
     def test_latent_prefill_decode_mixed(self):
         for mode, query_lens, kv_lens, mixed_prefill_reqs in (
             # No cached prefixes.
