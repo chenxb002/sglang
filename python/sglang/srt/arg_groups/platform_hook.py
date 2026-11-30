@@ -56,7 +56,28 @@ def handle_mlu_backends(server_args: Any):
     if cfg.speculative_algorithm is not None:
         handle_mlu_speculative_defaults(server_args)
         cfg = resolving_view(server_args)
-    graph_config = cfg.cuda_graph_config
+    else:
+        _resolve_mlu_graph_config(server_args)
+    if cfg.quantization is not None:
+        raise NotImplementedError(
+            "MLU inference currently requires unquantized weights."
+        )
+    if cfg.sampling_backend not in (None, "pytorch"):
+        raise ValueError("MLU inference requires the pytorch sampling backend.")
+    if cfg.sampling_backend is None:
+        declare_resolution(
+            server_args, "handle_mlu_backends", sampling_backend="pytorch"
+        )
+    if cfg.page_size is None:
+        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
+    # MLU does not support CustomAllReduce.
+    declare_resolution(
+        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+    )
+
+
+def _resolve_mlu_graph_config(server_args: Any) -> None:
+    graph_config = resolving_view(server_args).cuda_graph_config
     if (
         graph_config.decode.backend != Backend.DISABLED
         and envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
@@ -104,22 +125,6 @@ def handle_mlu_backends(server_args: Any):
         declare_resolution(
             server_args, "handle_mlu_backends", cuda_graph_config=graph_config
         )
-    if cfg.quantization is not None:
-        raise NotImplementedError(
-            "MLU inference currently requires unquantized weights."
-        )
-    if cfg.sampling_backend not in (None, "pytorch"):
-        raise ValueError("MLU inference requires the pytorch sampling backend.")
-    if cfg.sampling_backend is None:
-        declare_resolution(
-            server_args, "handle_mlu_backends", sampling_backend="pytorch"
-        )
-    if cfg.page_size is None:
-        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
-    # MLU does not support CustomAllReduce.
-    declare_resolution(
-        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
-    )
 
 
 def handle_mlu_speculative_defaults(server_args: Any) -> None:
@@ -224,6 +229,9 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
         )
     if cfg.speculative_algorithm is not None:
         handle_mlu_speculative_defaults(server_args)
+        # Model defaults can select Triton and disable speculative graphs. Check
+        # graph-only options against that final policy, not the early default.
+        _resolve_mlu_graph_config(server_args)
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
