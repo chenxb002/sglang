@@ -805,6 +805,311 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
             _ = plat_mod.nonexistent_attribute
 
 
+class TestMluSRTPlatform(CustomTestCase):
+    """Native speculative graphs and eager fallbacks on MLU."""
+
+    @staticmethod
+    def _make_args(**fields):
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        fields.setdefault("cuda_graph_config", CudaGraphConfig())
+        return ServerArgs(model_path="unused", device="mlu", **fields)
+
+    def test_speculative_graph_defaults_and_guards(self):
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+        )
+
+        for algorithm in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE"):
+            args = self._make_args(
+                speculative_algorithm=algorithm,
+                cuda_graph_config=CudaGraphConfig(),
+            )
+            handle_mlu_backends(args)
+            for field, expected in (
+                ("speculative_eagle_topk", 1),
+                ("speculative_num_steps", 3),
+                ("speculative_num_draft_tokens", 4),
+                ("disable_cuda_graph", False),
+                ("disable_overlap_schedule", True),
+            ):
+                self.assertEqual(resolution_result(args, field), expected)
+            graph = resolution_result(args, "cuda_graph_config")
+            self.assertEqual(graph.decode.backend, Backend.FULL)
+            self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+            self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
+        for fields in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_num_steps": 0},
+            {"speculative_num_steps": 2, "speculative_num_draft_tokens": 4},
+            {"speculative_draft_attention_backend": "triton"},
+        ):
+            with self.subTest(fields=fields):
+                args = self._make_args(
+                    speculative_algorithm="EAGLE",
+                    attention_backend="mlu",
+                    **fields,
+                )
+                with self.assertRaises(ValueError):
+                    handle_mlu_backends(args)
+
+    def test_speculative_algorithm_is_case_insensitive(self):
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+
+        for algorithm in ("eagle", "EaGlE3", "nextn", "standalone"):
+            with self.subTest(algorithm=algorithm):
+                args = self._make_args(speculative_algorithm=algorithm)
+                handle_mlu_backends(args)
+                self.assertEqual(
+                    resolution_result(args, "speculative_algorithm"), algorithm.upper()
+                )
+                self.assertEqual(args.speculative_algorithm, algorithm)
+
+    def test_model_default_triton_speculation_stays_eager(self):
+        from sglang.srt.arg_groups.model_overrides.olmo2 import _olmo2_overrides
+        from sglang.srt.arg_groups.overrides import (
+            declare_resolution,
+            resolution_result,
+        )
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.runtime_context import override_platform
+
+        # Model overrides run after the early MLU defaults. OLMo2 selects Triton
+        # on MLU even when the launch did not specify an attention backend.
+        for topk, draft_backend in ((1, None), (2, None), (2, "triton")):
+            with self.subTest(topk=topk, draft_backend=draft_backend):
+                args = self._make_args(
+                    speculative_algorithm="STANDALONE",
+                    speculative_eagle_topk=topk,
+                    speculative_draft_attention_backend=draft_backend,
+                )
+                handle_mlu_backends(args)
+                with override_platform(is_cuda=False):
+                    defaults = _olmo2_overrides(args, None)
+                self.assertEqual(defaults["attention_backend"], "triton")
+                declare_resolution(args, "test_model_defaults", **defaults)
+                handle_mlu_attention_backend_compatibility(args)
+                graph = resolution_result(args, "cuda_graph_config")
+                self.assertEqual(graph.decode.backend, Backend.DISABLED)
+                self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+                self.assertTrue(resolution_result(args, "disable_cuda_graph"))
+
+    def test_native_default_rejects_tree_and_mismatched_draft(self):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+
+        for fields in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_draft_attention_backend": "triton"},
+        ):
+            with self.subTest(fields=fields):
+                args = self._make_args(speculative_algorithm="EAGLE", **fields)
+                handle_mlu_backends(args)
+                declare_resolution(
+                    args, "test_platform_default", attention_backend="mlu"
+                )
+                with self.assertRaises(ValueError):
+                    handle_mlu_attention_backend_compatibility(args)
+
+    def test_speculative_graph_options_follow_model_backend_defaults(self):
+        from contextlib import ExitStack
+
+        from sglang.srt.arg_groups.model_overrides.olmo2 import _olmo2_overrides
+        from sglang.srt.arg_groups.overrides import (
+            declare_resolution,
+            resolution_result,
+        )
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.runtime_context import override_platform
+
+        # The same graph-only settings are irrelevant to eager Triton speculation
+        # but must still be rejected when the resolved native backend uses graphs.
+        for backend in ("triton", "mlu"):
+            for flag, decode, error in (
+                (envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH, "full", "METADATA_GLUE_GRAPH"),
+                (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, "full", "deduplication"),
+                (None, "breakable", "MLU decode graph.*full.*disabled"),
+            ):
+                with self.subTest(backend=backend, error=error), ExitStack() as stack:
+                    if flag is not None:
+                        stack.enter_context(flag.override(True))
+                    if backend == "mlu":
+                        stack.enter_context(self.assertRaisesRegex(ValueError, error))
+                    args = self._make_args(
+                        speculative_algorithm="STANDALONE",
+                        cuda_graph_config=CudaGraphConfig.from_dict(
+                            {"decode": {"backend": decode}}
+                        ),
+                    )
+                    handle_mlu_backends(args)
+                    if backend == "triton":
+                        with override_platform(is_cuda=False):
+                            defaults = _olmo2_overrides(args, None)
+                    else:
+                        defaults = {"attention_backend": "mlu"}
+                    declare_resolution(args, "test_model_defaults", **defaults)
+                    handle_mlu_attention_backend_compatibility(args)
+                    graph = resolution_result(args, "cuda_graph_config")
+                    self.assertEqual(graph.decode.backend, Backend.DISABLED)
+                    self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+
+    def test_native_speculative_graphs_follow_async_assert(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+
+        for enabled, expected in ((True, Backend.DISABLED), (False, Backend.FULL)):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(enabled),
+            ):
+                args = self._make_args(
+                    attention_backend="mlu",
+                    speculative_algorithm="EAGLE3",
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {
+                            "decode": {"backend": "full"},
+                            "prefill": {"backend": "breakable"},
+                        }
+                    ),
+                )
+                handle_mlu_backends(args)
+                handle_mlu_attention_backend_compatibility(args)
+                graph = resolving_view(args).cuda_graph_config
+                self.assertEqual(graph.decode.backend, expected)
+                self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+
+    def test_triton_speculative_tree_defaults(self):
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+
+        for topk, tokens in ((1, 4), (2, 7), (4, 12)):
+            with self.subTest(topk=topk):
+                args = self._make_args(
+                    attention_backend="triton",
+                    speculative_algorithm="EAGLE3",
+                    speculative_eagle_topk=topk,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=tokens,
+                )
+                handle_mlu_backends(args)
+                handle_mlu_attention_backend_compatibility(args)
+                self.assertEqual(
+                    resolution_result(args, "speculative_eagle_topk"), topk
+                )
+                self.assertEqual(
+                    resolution_result(args, "speculative_num_draft_tokens"), tokens
+                )
+                self.assertTrue(resolution_result(args, "disable_overlap_schedule"))
+                self.assertTrue(resolution_result(args, "disable_cuda_graph"))
+
+    def test_speculative_rejects_dp_and_incompatible_late_defaults(self):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.arg_groups.platform_hook import (
+            handle_mlu_attention_backend_compatibility,
+            handle_mlu_backends,
+        )
+
+        args = self._make_args(
+            speculative_algorithm="EAGLE",
+            attn_dp_size=2,
+            tp_size=2,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "DP attention"):
+            handle_mlu_backends(args)
+        args = self._make_args(
+            speculative_algorithm="EAGLE",
+        )
+        handle_mlu_backends(args)
+        declare_resolution(
+            args,
+            "test_model_defaults",
+            attention_backend="triton",
+            speculative_draft_attention_backend="mlu",
+        )
+        with self.assertRaisesRegex(ValueError, "same attention backend"):
+            handle_mlu_attention_backend_compatibility(args)
+
+    def test_graph_defaults_are_scoped_to_speculation(self):
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+        )
+
+        graph_config = CudaGraphConfig.from_dict(
+            {"decode": {"backend": "full"}, "prefill": {"backend": "breakable"}}
+        )
+        for algorithm in (None, "EAGLE3"):
+            with self.subTest(algorithm=algorithm):
+                args = self._make_args(
+                    speculative_algorithm=algorithm, cuda_graph_config=graph_config
+                )
+                handle_mlu_backends(args)
+                resolved = resolution_result(args, "cuda_graph_config")
+                if algorithm is None:
+                    self.assertEqual(resolved, graph_config)
+                else:
+                    self.assertEqual(resolved.decode.backend, Backend.FULL)
+                    self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
+                self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
+                self.assertEqual(
+                    args.cuda_graph_config.prefill.backend, Backend.BREAKABLE
+                )
+
+    def test_eager_speculation_ignores_disabled_graph_options(self):
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+        with (
+            envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(True),
+            envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(True),
+            envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.override(True),
+        ):
+            args = self._make_args(
+                speculative_algorithm="EAGLE3",
+                cuda_graph_config=CudaGraphConfig.from_dict(
+                    {
+                        "decode": {"backend": "disabled"},
+                        "prefill": {"backend": "breakable"},
+                    }
+                ),
+            )
+            handle_mlu_backends(args)
+
+    def test_unsupported_speculative_algorithm(self):
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+
+        with self.assertRaisesRegex(NotImplementedError, "MLU supports"):
+            handle_mlu_backends(self._make_args(speculative_algorithm="NGRAM"))
+
+
 class TestMLUGraphBackendValidation(CustomTestCase):
     def test_async_assert_keeps_mlu_graphs_eager(self):
         """CPU assertion fallbacks in KV writes and embeddings cannot be captured."""

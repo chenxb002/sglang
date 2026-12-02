@@ -24,7 +24,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.device import is_host_cpu_arm64
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,31 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
-    graph_config = cfg.cuda_graph_config
+    if cfg.speculative_algorithm is not None:
+        handle_mlu_speculative_defaults(server_args)
+        cfg = resolving_view(server_args)
+    else:
+        _resolve_mlu_graph_config(server_args)
+    if cfg.quantization is not None:
+        raise NotImplementedError(
+            "MLU inference currently requires unquantized weights."
+        )
+    if cfg.sampling_backend not in (None, "pytorch"):
+        raise ValueError("MLU inference requires the pytorch sampling backend.")
+    if cfg.sampling_backend is None:
+        declare_resolution(
+            server_args, "handle_mlu_backends", sampling_backend="pytorch"
+        )
+    if cfg.page_size is None:
+        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
+    # MLU does not support CustomAllReduce.
+    declare_resolution(
+        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+    )
+
+
+def _resolve_mlu_graph_config(server_args: Any) -> None:
+    graph_config = resolving_view(server_args).cuda_graph_config
     if (
         graph_config.decode.backend != Backend.DISABLED
         and envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
@@ -101,23 +125,87 @@ def handle_mlu_backends(server_args: Any):
         declare_resolution(
             server_args, "handle_mlu_backends", cuda_graph_config=graph_config
         )
-    if cfg.quantization is not None:
+
+
+def handle_mlu_speculative_defaults(server_args: Any) -> None:
+    """Synchronous native MLU chain graphs or eager Triton speculation."""
+    cfg = resolving_view(server_args)
+    algorithm = cfg.speculative_algorithm.upper()
+    if algorithm not in (
+        "EAGLE",
+        "EAGLE3",
+        "NEXTN",
+        "STANDALONE",
+    ):
         raise NotImplementedError(
-            "MLU inference currently requires unquantized weights."
+            "MLU supports EAGLE/EAGLE3/NEXTN/STANDALONE speculative decoding."
         )
-    if cfg.speculative_algorithm is not None:
-        raise NotImplementedError("MLU speculative decoding is not supported yet.")
-    if cfg.sampling_backend not in (None, "pytorch"):
-        raise ValueError("MLU inference requires the pytorch sampling backend.")
-    if cfg.sampling_backend is None:
-        declare_resolution(
-            server_args, "handle_mlu_backends", sampling_backend="pytorch"
+    prefill_backend, decode_backend = attention_backends_of(cfg)
+    use_triton = prefill_backend == decode_backend == "triton"
+    # The early platform hook precedes model-specific attention defaults (e.g.
+    # OLMo2 selects Triton). Recheck backend-dependent rules after those resolve.
+    backends_resolved = prefill_backend is not None and decode_backend is not None
+    topk = cfg.speculative_eagle_topk
+    if topk is None:
+        topk = 1
+    if topk < 1 or (backends_resolved and not use_triton and topk != 1):
+        raise ValueError(
+            "MLU speculative decoding requires topk=1 unless both attention "
+            "phases use Triton; topk must be positive."
         )
-    if cfg.page_size is None:
-        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
-    # MLU does not support CustomAllReduce.
+    steps = cfg.speculative_num_steps
+    if steps is None:
+        steps = 3
+    if steps < 1:
+        raise ValueError("MLU speculative decoding requires positive num_steps.")
+    tokens = cfg.speculative_num_draft_tokens
+    if tokens is None:
+        tokens = steps + 1
+    if topk == 1 and tokens != steps + 1:
+        raise ValueError(
+            "MLU speculative decoding requires num_draft_tokens=num_steps+1."
+        )
+    if topk > 1 and not 2 <= tokens <= steps * topk + 1:
+        raise ValueError(
+            "MLU tree decoding requires 2 <= num_draft_tokens <= steps*topk+1."
+        )
+    backend = "triton" if use_triton else "mlu"
+    for field in (
+        "prefill_attention_backend",
+        "decode_attention_backend",
+        "speculative_draft_attention_backend",
+    ):
+        if backends_resolved and getattr(cfg, field) not in (None, backend):
+            raise ValueError(
+                "MLU speculative target and draft must use the same attention backend."
+            )
+    if (
+        attn_dp_enabled_of(cfg)
+        or cfg.enable_multi_layer_eagle
+        or cfg.speculative_adaptive
+    ):
+        raise NotImplementedError(
+            "MLU speculative decoding does not yet support DP attention, multi-layer EAGLE or adaptive drafting."
+        )
+    graph_fields = {}
+    if cfg.cuda_graph_config is not None:
+        graph_config = cfg.cuda_graph_config
+        # Native topk=1 supports full target-verify, draft-decode and draft-extend
+        # graphs. Prefill stays eager; Triton speculation retains its eager path.
+        for phase in Phase.ALL if use_triton else (Phase.PREFILL,):
+            graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
+        graph_fields["cuda_graph_config"] = graph_config
+    if use_triton:
+        graph_fields["disable_cuda_graph"] = True
     declare_resolution(
-        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+        server_args,
+        "handle_mlu_speculative_defaults",
+        speculative_algorithm=algorithm,
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=tokens,
+        speculative_eagle_topk=topk,
+        disable_overlap_schedule=True,
+        **graph_fields,
     )
 
 
@@ -139,6 +227,11 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
+    if cfg.speculative_algorithm is not None:
+        handle_mlu_speculative_defaults(server_args)
+        # Model defaults can select Triton and disable speculative graphs. Check
+        # graph-only options against that final policy, not the early default.
+        _resolve_mlu_graph_config(server_args)
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
